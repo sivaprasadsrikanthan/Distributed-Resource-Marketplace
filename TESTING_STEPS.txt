@@ -1,0 +1,51 @@
+Distributed Resource Marketplace - Testing Steps
+===============================================
+
+1. Install Python 3.10+.
+2. Open a terminal in the project folder.
+3. Install dependencies:
+   pip install -r requirements.txt
+
+FASTEST OPTION
+--------------
+Run everything automatically:
+
+   python src/run_experiments.py --num-tasks 15 --concurrency 6
+
+Then generate plots:
+
+   python src/plot_results.py
+
+MANUAL OPTION
+-------------
+Start worker nodes first in three separate terminals:
+
+Terminal 1:
+   python src/worker.py --port 5001 --worker-id W1 --cpu 120 --memory 140 --network-cost 1.5
+
+Terminal 2:
+   python src/worker.py --port 5002 --worker-id W2 --cpu 95 --memory 110 --network-cost 1.0
+
+Terminal 3:
+   python src/worker.py --port 5003 --worker-id W3 --cpu 80 --memory 90 --network-cost 2.2
+
+Then in a fourth terminal run one scheduler:
+
+   python src/coordinator.py --scheduler marketplace --workload normal --num-tasks 15 --concurrency 6 --results-dir results
+
+Change scheduler as needed:
+   round_robin
+   least_loaded
+   marketplace
+
+Change workload as needed:
+   normal
+   high
+   burst
+
+EXPECTED OUTPUT
+---------------
+- Worker terminals stay running and accept requests.
+- Coordinator prints task assignments and a final summary.
+- CSV files appear inside results/.
+- Plot PNG files appear after running plot_results.py.
