@@ -1,52 +1,27 @@
-from __future__ import annotations
-
+"""Generate repeatable CPU/memory tasks with explicit arrival times.
+Burst traffic switches from spaced arrivals to a tightly packed demand spike.
+"""
 import random
-from typing import List
-
 from models import Task
 
 
 class WorkloadFactory:
+    # Build deterministic tasks with comparable work across schedulers.
     @staticmethod
-    def make(workload_name: str, num_tasks: int, seed: int = 42) -> List[Task]:
+    def make(workload_name, num_tasks, seed=42):
+        if workload_name not in ('normal', 'high', 'burst') or not 1 <= num_tasks <= 10000:
+            raise ValueError('Invalid workload or task count')
         rng = random.Random(seed)
-        tasks: List[Task] = []
-        workload_name = workload_name.lower()
-        for task_id in range(1, num_tasks + 1):
-            if workload_name == 'normal':
-                task = Task(
-                    task_id=task_id,
-                    cpu_demand=rng.uniform(10, 35),
-                    memory_demand=rng.uniform(10, 40),
-                    network_cost=rng.uniform(1, 4),
-                    duration_ms=rng.randint(300, 900),
-                )
-            elif workload_name == 'high':
-                task = Task(
-                    task_id=task_id,
-                    cpu_demand=rng.uniform(25, 60),
-                    memory_demand=rng.uniform(20, 70),
-                    network_cost=rng.uniform(2, 6),
-                    duration_ms=rng.randint(700, 1600),
-                )
-            elif workload_name == 'burst':
-                if task_id % 5 == 0:
-                    task = Task(
-                        task_id=task_id,
-                        cpu_demand=rng.uniform(40, 75),
-                        memory_demand=rng.uniform(30, 80),
-                        network_cost=rng.uniform(3, 8),
-                        duration_ms=rng.randint(1200, 2000),
-                    )
-                else:
-                    task = Task(
-                        task_id=task_id,
-                        cpu_demand=rng.uniform(5, 25),
-                        memory_demand=rng.uniform(5, 30),
-                        network_cost=rng.uniform(1, 3),
-                        duration_ms=rng.randint(250, 700),
-                    )
-            else:
-                raise ValueError(f'Unknown workload: {workload_name}')
-            tasks.append(task)
+        tasks = []
+        for index in range(num_tasks):
+            high = workload_name == 'high'
+            arrival = index * (10 if high else 80)
+            if workload_name == 'burst':
+                split = max(1, num_tasks // 3)
+                arrival = index * 80 if index < split else split * 80 + (index - split) * 2
+            tasks.append(Task(index + 1, rng.randint(25, 50) if high else rng.randint(10, 35),
+                              rng.randint(16, 48) if high else rng.randint(4, 24),
+                              rng.uniform(1, 8), arrival_ms=arrival,
+                              iterations=rng.randint(400, 800) if high else rng.randint(100, 300),
+                              seed=rng.randrange(2**32)))
         return tasks

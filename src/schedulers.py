@@ -1,66 +1,70 @@
-from __future__ import annotations
-
-from abc import ABC, abstractmethod
-from typing import List, Tuple
-
-from models import Task, WorkerStatus
+"""Choose workers after the coordinator applies resource reservations.
+Compare round robin, least loaded, legacy bids, and normalized marketplace bids.
+"""
+import math
 
 
-class BaseScheduler(ABC):
-    name: str
-
-    @abstractmethod
-    def choose_worker(self, task: Task, workers: List[WorkerStatus]) -> Tuple[WorkerStatus, float]:
-        raise NotImplementedError
-
-
-class RoundRobinScheduler(BaseScheduler):
+class RoundRobinScheduler:
     name = 'round_robin'
 
-    def __init__(self) -> None:
-        self._index = 0
+    # Remember the last worker to rotate across changing eligible sets.
+    def __init__(self):
+        self.last = None
 
-    def choose_worker(self, task: Task, workers: List[WorkerStatus]) -> Tuple[WorkerStatus, float]:
-        worker = workers[self._index % len(workers)]
-        self._index += 1
+    # Select the next eligible worker in stable ID order.
+    def choose_worker(self, task, workers):
+        ordered = sorted(workers, key=lambda w: w.worker_id)
+        worker = next((w for w in ordered if self.last is None or w.worker_id > self.last), ordered[0])
+        self.last = worker.worker_id
         return worker, 0.0
 
 
-class LeastLoadedScheduler(BaseScheduler):
+class LeastLoadedScheduler:
     name = 'least_loaded'
 
-    def choose_worker(self, task: Task, workers: List[WorkerStatus]) -> Tuple[WorkerStatus, float]:
-        worker = min(workers, key=lambda w: (w.active_tasks, -w.cpu_available, -w.memory_available))
-        return worker, float(worker.active_tasks)
+    # Prefer the lowest reserved slot fraction, breaking ties by free CPU.
+    def choose_worker(self, task, workers):
+        worker = min(workers, key=lambda w: (w.active_tasks / w.max_concurrency, -w.cpu_available, w.worker_id))
+        return worker, worker.active_tasks / worker.max_concurrency
 
 
-class MarketplaceScheduler(BaseScheduler):
+class MarketplaceScheduler:
     name = 'marketplace'
 
-    def __init__(self, alpha: float = 0.5, beta: float = 0.3, gamma: float = 0.2) -> None:
-        self.alpha = alpha
-        self.beta = beta
-        self.gamma = gamma
+    # Validate weights and select normalized or legacy network costs.
+    def __init__(self, alpha=.5, beta=.3, gamma=.2, legacy=False):
+        if any(not math.isfinite(v) or v < 0 for v in (alpha, beta, gamma)) or alpha + beta + gamma == 0:
+            raise ValueError('Weights must be finite, nonnegative, and not all zero')
+        total = alpha + beta + gamma
+        self.alpha, self.beta, self.gamma = alpha / total, beta / total, gamma / total
+        self.legacy = legacy
+        self.name = 'marketplace_legacy' if legacy else 'marketplace'
 
-    def bid(self, task: Task, worker: WorkerStatus) -> float:
-        cpu_term = self.alpha * (task.cpu_demand / max(worker.cpu_available, 1.0))
-        mem_term = self.beta * (task.memory_demand / max(worker.memory_available, 1.0))
-        net_term = self.gamma * (task.network_cost + worker.network_cost)
-        load_penalty = 0.1 * worker.active_tasks
-        return cpu_term + mem_term + net_term + load_penalty
+    # Calculate dimensionless remaining-resource costs and worker-specific network cost.
+    def bid(self, task, worker):
+        if self.legacy:
+            network = task.network_cost + worker.network_cost
+            load = .1 * worker.active_tasks
+        else:
+            raw_network = task.network_cost * worker.network_cost
+            network = raw_network / (1 + raw_network)
+            load = .1 * worker.active_tasks / worker.max_concurrency
+        cpu = task.cpu_demand / max(worker.cpu_available, .001)
+        memory = task.memory_demand / max(worker.memory_available, .001)
+        return self.alpha * cpu + self.beta * memory + self.gamma * network + load
 
-    def choose_worker(self, task: Task, workers: List[WorkerStatus]) -> Tuple[WorkerStatus, float]:
-        bids = [(w, self.bid(task, w)) for w in workers]
-        worker, score = min(bids, key=lambda item: item[1])
-        return worker, score
+    # Choose the lowest bid with deterministic tie breaking.
+    def choose_worker(self, task, workers):
+        worker = min(workers, key=lambda w: (self.bid(task, w), w.worker_id))
+        return worker, self.bid(task, worker)
 
 
-def build_scheduler(name: str) -> BaseScheduler:
-    name = name.strip().lower()
+# Construct one supported policy with configurable marketplace weights.
+def build_scheduler(name, alpha=.5, beta=.3, gamma=.2):
     if name == 'round_robin':
         return RoundRobinScheduler()
     if name == 'least_loaded':
         return LeastLoadedScheduler()
-    if name == 'marketplace':
-        return MarketplaceScheduler()
+    if name in ('marketplace', 'marketplace_legacy'):
+        return MarketplaceScheduler(alpha, beta, gamma, name.endswith('_legacy'))
     raise ValueError(f'Unknown scheduler: {name}')

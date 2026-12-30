@@ -1,2 +1,2 @@
-pandas>=2.0.0
-matplotlib>=3.7.0
+# Describe runtime dependencies for the application and tests.
+# Everything uses the Python 3.10+ standard library; no packages are required.

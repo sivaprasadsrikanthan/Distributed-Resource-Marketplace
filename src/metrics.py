@@ -1,9 +1,11 @@
-from __future__ import annotations
-
+"""Calculate complete-population fairness, latency, and throughput metrics.
+CSV exports retain every task outcome so failed work cannot inflate comparisons.
+"""
 import csv
-import os
-from dataclasses import dataclass
-from typing import List, Dict
+from dataclasses import asdict, dataclass
+import math
+from pathlib import Path
+import statistics
 
 
 @dataclass
@@ -15,76 +17,86 @@ class TaskRecord:
     dispatch_ts: float
     complete_ts: float
     completion_latency_ms: float
+    outcome: str = 'done'
+    attempts: int = 1
+    queue_wait_ms: float = 0
 
 
-@dataclass
-class SummaryRecord:
-    scheduler: str
-    workload: str
-    num_tasks: int
-    avg_latency_ms: float
-    throughput_tasks_per_sec: float
-    fairness_index: float
-    coordinator_messages: int
+# Write dictionaries to CSV, optionally appending compatible summary rows.
+def write_csv(path, rows, append=False):
+    if not rows:
+        return
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing = append and path.exists() and path.stat().st_size > 0
+    if existing:
+        with path.open(newline='', encoding='utf-8') as stream:
+            if next(csv.reader(stream)) != list(rows[0]):
+                raise ValueError('CSV schema differs; use a new results directory')
+    with path.open('a' if append else 'w', newline='', encoding='utf-8') as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+        if not existing:
+            writer.writeheader()
+        writer.writerows(rows)
+
+
+# Return the nearest-rank percentile, including the upper tail of small samples.
+def percentile(values, fraction=.95):
+    return sorted(values)[max(0, math.ceil(len(values) * fraction) - 1)] if values else 0.0
 
 
 class MetricsCollector:
-    def __init__(self) -> None:
-        self.task_records: List[TaskRecord] = []
+    # Preserve the configured population, including offline and unused workers.
+    def __init__(self, worker_ids):
+        self.worker_ids = list(worker_ids)
+        if not self.worker_ids or len(set(self.worker_ids)) != len(self.worker_ids):
+            raise ValueError('Provide distinct worker IDs')
+        self.task_records = []
 
-    def add_task_record(self, record: TaskRecord) -> None:
+    # Record one terminal outcome for each generated task.
+    def add_task_record(self, record):
+        if record.assigned_worker and record.assigned_worker not in self.worker_ids:
+            raise ValueError('Unknown worker in task record')
         self.task_records.append(record)
 
-    def fairness_index(self) -> float:
-        counts: Dict[str, int] = {}
-        for r in self.task_records:
-            counts[r.assigned_worker] = counts.get(r.assigned_worker, 0) + 1
-        if not counts:
-            return 0.0
+    # Calculate Jain fairness over successful task counts for every worker.
+    def fairness_index(self):
+        counts = {worker: 0 for worker in self.worker_ids}
+        for record in self.task_records:
+            if record.outcome == 'done':
+                counts[record.assigned_worker] += 1
         values = list(counts.values())
-        numerator = sum(values) ** 2
-        denominator = len(values) * sum(v * v for v in values)
-        return numerator / denominator if denominator else 0.0
+        denominator = len(values) * sum(value**2 for value in values)
+        return sum(values)**2 / denominator if denominator else 0.0
 
-    def avg_latency_ms(self) -> float:
+    # Return success latencies measured from scheduled arrival by one monotonic clock.
+    def latencies(self):
+        return [r.completion_latency_ms for r in self.task_records if r.outcome == 'done']
+
+    # Average successful end-to-end latency, including time in the coordinator queue.
+    def avg_latency_ms(self):
+        values = self.latencies()
+        return statistics.mean(values) if values else 0.0
+
+    # Count successful completions over the full run, including failure wait time.
+    def throughput_tasks_per_sec(self):
         if not self.task_records:
             return 0.0
-        return sum(r.completion_latency_ms for r in self.task_records) / len(self.task_records)
+        elapsed = max(r.complete_ts for r in self.task_records) - min(r.dispatch_ts for r in self.task_records)
+        return len(self.latencies()) / max(elapsed, 1e-9)
 
-    def throughput_tasks_per_sec(self) -> float:
-        if not self.task_records:
-            return 0.0
-        start = min(r.dispatch_ts for r in self.task_records)
-        end = max(r.complete_ts for r in self.task_records)
-        elapsed = max(end - start, 1e-9)
-        return len(self.task_records) / elapsed
+    # Build a per-seed summary with failures, p95, and latency variation.
+    def summary(self, scheduler, workload, seed, messages):
+        values = self.latencies()
+        return dict(scheduler=scheduler, workload=workload, seed=seed,
+                    num_tasks=len(self.task_records), completed=len(values),
+                    failed=sum(r.outcome == 'failed' for r in self.task_records),
+                    unknown=sum(r.outcome == 'unknown' for r in self.task_records),
+                    avg_latency_ms=self.avg_latency_ms(), p95_latency_ms=percentile(values),
+                    latency_stdev_ms=statistics.stdev(values) if len(values) > 1 else 0.0,
+                    throughput_tasks_per_sec=self.throughput_tasks_per_sec(),
+                    fairness_index=self.fairness_index(), coordinator_messages=messages)
 
-    def export_task_csv(self, output_path: str) -> None:
-        os.makedirs(os.path.dirname(output_path), exist_ok=True)
-        with open(output_path, 'w', newline='', encoding='utf-8') as f:
-            writer = csv.writer(f)
-            writer.writerow([
-                'task_id', 'scheduler', 'assigned_worker', 'duration_ms',
-                'dispatch_ts', 'complete_ts', 'completion_latency_ms'
-            ])
-            for r in self.task_records:
-                writer.writerow([
-                    r.task_id, r.scheduler, r.assigned_worker, r.duration_ms,
-                    r.dispatch_ts, r.complete_ts, r.completion_latency_ms
-                ])
-
-    def export_summary_csv(self, output_path: str, summary: SummaryRecord) -> None:
-        os.makedirs(os.path.dirname(output_path), exist_ok=True)
-        file_exists = os.path.exists(output_path)
-        with open(output_path, 'a', newline='', encoding='utf-8') as f:
-            writer = csv.writer(f)
-            if not file_exists:
-                writer.writerow([
-                    'scheduler', 'workload', 'num_tasks', 'avg_latency_ms',
-                    'throughput_tasks_per_sec', 'fairness_index', 'coordinator_messages'
-                ])
-            writer.writerow([
-                summary.scheduler, summary.workload, summary.num_tasks,
-                round(summary.avg_latency_ms, 3), round(summary.throughput_tasks_per_sec, 3),
-                round(summary.fairness_index, 4), summary.coordinator_messages
-            ])
+    # Export successful and unsuccessful task records using a consistent schema.
+    def export_task_csv(self, output_path):
+        write_csv(output_path, [asdict(r) for r in self.task_records])

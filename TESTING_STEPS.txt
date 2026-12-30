@@ -1,51 +1,33 @@
-Distributed Resource Marketplace - Testing Steps
-===============================================
+This file provides a short, reproducible local validation sequence.
+The commands run the standard-library tests, a paired benchmark, plots, and dashboard.
 
-1. Install Python 3.10+.
-2. Open a terminal in the project folder.
-3. Install dependencies:
-   pip install -r requirements.txt
+Run from C:\GITHUB\drm_project\drm_project using Python 3.10+:
 
-FASTEST OPTION
---------------
-Run everything automatically:
+1. Check the interpreter:
+   python --version
 
-   python src/run_experiments.py --num-tasks 15 --concurrency 6
+2. Run unit and loopback integration tests:
+   python -m unittest discover -s tests -v
+   Expected: test names followed by ok, then Ran ... tests and OK.
+   The TLS integration test skips if OpenSSL cannot be found.
 
-Then generate plots:
+3. Run all four schedulers against all three workloads and three seeds:
+   python src/run_experiments.py --num-tasks 6 --seeds 11 22 33 --base-port 6301 --results-dir results/my-first-benchmark
+   Use a new results directory for each batch.
+   Expected: worker startup messages, 36 JSON run summaries, and Benchmark complete.
+   On a healthy local machine, each summary should show completed=6, failed=0, unknown=0.
+   Latency and throughput values vary with machine load.
 
-   python src/plot_results.py
+4. Generate aggregate charts:
+   python src/plot_results.py --summary results/my-first-benchmark/aggregate.csv --output results/my-first-benchmark/plots
+   Expected: four Saved plot lines for SVG files.
 
-MANUAL OPTION
--------------
-Start worker nodes first in three separate terminals:
+5. View telemetry:
+   python src/dashboard.py --results-dir results/my-first-benchmark --port 8080
+   Open http://127.0.0.1:8080.
+   GET /api/metrics serves the latest JSON snapshot.
+   Run the dashboard while a fresh batch is executing to see updates.
 
-Terminal 1:
-   python src/worker.py --port 5001 --worker-id W1 --cpu 120 --memory 140 --network-cost 1.5
-
-Terminal 2:
-   python src/worker.py --port 5002 --worker-id W2 --cpu 95 --memory 110 --network-cost 1.0
-
-Terminal 3:
-   python src/worker.py --port 5003 --worker-id W3 --cpu 80 --memory 90 --network-cost 2.2
-
-Then in a fourth terminal run one scheduler:
-
-   python src/coordinator.py --scheduler marketplace --workload normal --num-tasks 15 --concurrency 6 --results-dir results
-
-Change scheduler as needed:
-   round_robin
-   least_loaded
-   marketplace
-
-Change workload as needed:
-   normal
-   high
-   burst
-
-EXPECTED OUTPUT
----------------
-- Worker terminals stay running and accept requests.
-- Coordinator prints task assignments and a final summary.
-- CSV files appear inside results/.
-- Plot PNG files appear after running plot_results.py.
+See Readme.md for manual workers, configurable discovery, authenticated TLS,
+metric definitions, outputs, and failure-handling limits. Remote certificate
+paths in those examples are placeholders and must be provisioned separately.
